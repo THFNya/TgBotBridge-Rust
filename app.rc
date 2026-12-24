@@ -1,8 +1,8 @@
 #pragma code_page(65001)
 
 1 VERSIONINFO
-FILEVERSION 2,1,0,0
-PRODUCTVERSION 2,1,0,0
+FILEVERSION 2,1,1,0
+PRODUCTVERSION 2,1,1,0
 FILEFLAGSMASK 0x3f
 FILEFLAGS 0x0
 FILEOS 0x40004
@@ -14,9 +14,9 @@ BEGIN
         BLOCK "040904b0"
         BEGIN
             VALUE "FileDescription", "Telegram Bot API to MTProto bridge (Rust/grammers)"
-            VALUE "FileVersion", "2.1.0"
+            VALUE "FileVersion", "2.1.1"
             VALUE "ProductName", "TgBotBridge Rust"
-            VALUE "ProductVersion", "2.1.0"
+            VALUE "ProductVersion", "2.1.1"
             VALUE "CompanyName", "TgBotBridge project"
             VALUE "LegalCopyright", "MIT; botproxybridge MIT; tg-ws-proxy MIT"
         END

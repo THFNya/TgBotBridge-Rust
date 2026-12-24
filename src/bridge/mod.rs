@@ -419,11 +419,10 @@ async fn start_bot(settings: &BridgeSettings, token: &str) -> Result<Arc<BotRunt
                     };
                     match update {
                         grammers_client::update::Update::NewMessage(msg) => {
-                            if msg.outgoing() {
-                                continue;
-                            }
-                            if let Some(value) = convert::message_to_update(&rt, &msg).await {
-                                rt.push_update(serde_json::json!({ "message": value }));
+                            if !msg.outgoing() {
+                                if let Some(value) = convert::message_to_update(&rt, &msg).await {
+                                    rt.push_update(serde_json::json!({ "message": value }));
+                                }
                             }
                         }
                         grammers_client::update::Update::CallbackQuery(query) => {
@@ -432,6 +431,12 @@ async fn start_bot(settings: &BridgeSettings, token: &str) -> Result<Arc<BotRunt
                             }
                         }
                         _ => {}
+                    }
+                    // grammers does not persist update state automatically. Without
+                    // this, every restart catches up from the state saved on the very
+                    // first start and replays old messages/callbacks to Bot API clients.
+                    if let Err(err) = stream.sync_update_state().await {
+                        rt.log(&format!("failed to persist updates state: {err}"));
                     }
                 }
                 Err(err) => {
