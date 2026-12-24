@@ -103,7 +103,11 @@ async fn any_handler(State(state): State<Arc<AppState>>, req: Request<axum::body
         let bot = match state.get_bot(token).await {
             Ok(b) => b,
             Err(err) => {
-                let line = format!("Bot API {method} failed: {}", err.description());
+                let line = format!(
+                    "Bot API {method} failed: {}{}",
+                    err.description(),
+                    payload_context(&payload)
+                );
                 crate::log_line(&line);
                 append_log(&state.settings.log_path, &line);
                 return error_response(err);
@@ -112,7 +116,11 @@ async fn any_handler(State(state): State<Arc<AppState>>, req: Request<axum::body
         match call_bot_api(&bot, method, &payload, upload.as_ref()).await {
             Ok(result) => axum::Json(json!({ "ok": true, "result": result })).into_response(),
             Err(err) => {
-                let line = format!("Bot API {method} failed: {}", err.description());
+                let line = format!(
+                    "Bot API {method} failed: {}{}",
+                    err.description(),
+                    payload_context(&payload)
+                );
                 crate::log_line(&line);
                 append_log(&state.settings.log_path, &line);
                 error_response(err)
@@ -120,6 +128,26 @@ async fn any_handler(State(state): State<Arc<AppState>>, req: Request<axum::body
         }
     } else {
         error_response(BridgeError::bad_request("Not Found"))
+    }
+}
+
+
+fn payload_context(payload: &Map<String, Value>) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for key in ["chat_id", "message_id", "callback_query_id", "file_id", "reply_to_message_id"] {
+        if let Some(value) = payload.get(key) {
+            let text = match value {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            };
+            let text: String = text.chars().take(80).collect();
+            parts.push(format!("{key}={text}"));
+        }
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", parts.join(" "))
     }
 }
 

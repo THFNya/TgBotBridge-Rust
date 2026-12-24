@@ -3,8 +3,8 @@ use crate::i18n::{is_en, tr};
 use crate::config::{
     is_hex_secret, parse_dc_ips, random_secret_hex, AppConfig, Paths,
 };
-use crate::process::{Backend, BackendCommand, SharedState};
-use crate::tray::{Tray, TrayEvent};
+use crate::control::IpcClient;
+use crate::process::{BackendCommand, RuntimeState};
 use crate::update::{
     check_updates, now_secs, AvailableUpdates, UpdateStatus,
 };
@@ -203,9 +203,9 @@ pub struct GuiApp {
     paths: Paths,
     shared: Arc<RwLock<AppConfig>>,
     draft: AppConfig,
-    backend: Arc<Backend>,
-    state: Arc<SharedState>,
-    tray: Arc<Tray>,
+    state: RuntimeState,
+    ipc: IpcClient,
+    tray_ready: bool,
     exit_app: Arc<AtomicBool>,
     updates: Arc<Mutex<AvailableUpdates>>,
     update_status: Arc<Mutex<UpdateStatus>>,
@@ -231,23 +231,21 @@ impl GuiApp {
     pub fn new(
         paths: Paths,
         shared: Arc<RwLock<AppConfig>>,
-        backend: Arc<Backend>,
+        ipc: IpcClient,
         updates: Arc<Mutex<AvailableUpdates>>,
         update_status: Arc<Mutex<UpdateStatus>>,
-        tray: Arc<Tray>,
         exit_app: Arc<AtomicBool>,
         open_settings: bool,
     ) -> Self {
         let draft = shared.read().map(|c| c.clone()).unwrap_or_default();
-        let state = backend.state.clone();
         Self {
             log: LogView::new(&paths),
             paths,
             shared,
             draft,
-            backend,
-            state,
-            tray,
+            state: RuntimeState::default(),
+            ipc,
+            tray_ready: true,
             exit_app,
             updates,
             update_status,
@@ -272,6 +270,63 @@ impl GuiApp {
         setup_style(&cc.egui_ctx);
         self.spawn_update_check();
         self
+    }
+
+    fn send_backend_command(&mut self, cmd: BackendCommand) {
+        let name = match cmd {
+            BackendCommand::Start => "start",
+            BackendCommand::Stop => "stop",
+            BackendCommand::Restart => "restart",
+            BackendCommand::Apply => "apply",
+            BackendCommand::Update { .. } => "update",
+            BackendCommand::Shutdown => "exit",
+        };
+        if let Err(err) = self.ipc.command(name) {
+            crate::log_line(&format!("IPC command {name} failed: {err}"));
+            self.toast(format!("IPC error: {err}"), true);
+        }
+    }
+
+    fn request_exit(&mut self) {
+        if !self.exit_app.swap(true, Ordering::SeqCst) {
+            let _ = self.ipc.command("exit");
+        }
+    }
+
+    fn poll_ipc(&mut self, ctx: &egui::Context) {
+        match self.ipc.poll() {
+            Ok(snap) => {
+                self.state = snap.state;
+                if let Ok(mut st) = self.update_status.lock() {
+                    *st = snap.update_status;
+                }
+                self.tray_ready = snap.tray_ready;
+                for ev in snap.ui_events {
+                    match ev.as_str() {
+                        "show_settings" => {
+                            self.tab = Tab::Settings;
+                            self.settings_tab = SettingsTab::BotApi;
+                        }
+                        "hide" => {
+                            self.hide_to_tray_requested = true;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                        "stop_services" => {
+                            self.toast(
+                                tr("Службы остановлены из трея", "Services stopped from tray"),
+                                false,
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Err(err) => {
+                crate::log_line(&format!("IPC lost: {err}"));
+                self.exit_app.store(true, Ordering::SeqCst);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
     }
 
     fn toast(&mut self, text: impl Into<String>, error: bool) {
@@ -330,9 +385,10 @@ impl GuiApp {
         }
         self.draft = cfg;
         if apply {
-            self.backend.send(BackendCommand::Apply);
+            self.send_backend_command(BackendCommand::Apply);
             self.toast(tr("Настройки сохранены, службы перезапускаются", "Settings saved, restarting services"), false);
         } else {
+            let _ = self.ipc.reload();
             self.toast(tr("Настройки сохранены", "Settings saved"), false);
         }
     }
@@ -399,14 +455,14 @@ impl GuiApp {
             && !self.checking_updates.load(Ordering::SeqCst)
         {
             self.auto_update_sent = true;
-            let running = self.state.snapshot().running;
+            let running = self.state.clone().running;
             let app_update = updates.has_app();
             crate::log_line(if app_update {
                 "Auto-update: starting application update"
             } else {
                 "Auto-update: starting component update"
             });
-            self.backend.send(BackendCommand::Update {
+            self.send_backend_command(BackendCommand::Update {
                 start_after: running,
             });
             self.toast(
@@ -421,7 +477,7 @@ impl GuiApp {
     }
 
     fn header(&mut self, ctx: &egui::Context) {
-        let state = self.state.snapshot();
+        let state = self.state.clone();
         egui::TopBottomPanel::top("header")
             .frame(
                 egui::Frame::new()
@@ -463,11 +519,11 @@ impl GuiApp {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if state.running {
                             if big_button(ui, tr("■  Остановить", "■  Stop"), RED.gamma_multiply(0.85)) {
-                                self.backend.send(BackendCommand::Stop);
+                                self.send_backend_command(BackendCommand::Stop);
                             }
                         } else if big_button(ui, tr("▶  Запустить", "▶  Start"), GREEN.gamma_multiply(0.8)) {
                             self.persist(false);
-                            self.backend.send(BackendCommand::Start);
+                            self.send_backend_command(BackendCommand::Start);
                         }
                         if ui
                             .add(
@@ -478,7 +534,7 @@ impl GuiApp {
                             .clicked()
                         {
                             self.persist(false);
-                            self.backend.send(BackendCommand::Restart);
+                            self.send_backend_command(BackendCommand::Restart);
                         }
                         if self.update_available() {
                             if big_button(ui, tr("⬆  Доступно обновление", "⬆  Update available"), AMBER) {
@@ -521,7 +577,7 @@ impl GuiApp {
                             .color(MUTED),
                     );
                     ui.add_space(10.0);
-                    let state = self.state.snapshot();
+                    let state = self.state.clone();
                     ui.label(
                         RichText::new(if state.running {
                             tr("Службы запущены", "Services are running")
@@ -536,7 +592,7 @@ impl GuiApp {
     }
 
     fn footer(&self, ctx: &egui::Context) {
-        let state = self.state.snapshot();
+        let state = self.state.clone();
         egui::TopBottomPanel::bottom("footer")
             .frame(
                 egui::Frame::new()
@@ -594,7 +650,7 @@ impl GuiApp {
     }
 
     fn overview(&mut self, ui: &mut egui::Ui) {
-        let state = self.state.snapshot();
+        let state = self.state.clone();
         let cfg = self.draft.clone();
 
         ui.heading(RichText::new(tr("Обзор", "Overview")).size(24.0).color(TEXT));
@@ -664,15 +720,15 @@ impl GuiApp {
                 ui.horizontal(|ui| {
                     if state.running {
                         if ui.button(tr("Остановить", "Stop")).clicked() {
-                            self.backend.send(BackendCommand::Stop);
+                            self.send_backend_command(BackendCommand::Stop);
                         }
                         if ui.button(tr("Перезапустить", "Restart")).clicked() {
                             self.persist(false);
-                            self.backend.send(BackendCommand::Restart);
+                            self.send_backend_command(BackendCommand::Restart);
                         }
                     } else if ui.button(tr("Запустить", "Start")).clicked() {
                         self.persist(false);
-                        self.backend.send(BackendCommand::Start);
+                        self.send_backend_command(BackendCommand::Start);
                     }
                 });
             });
@@ -966,7 +1022,7 @@ impl GuiApp {
     }
 
     fn botapi_tab(&mut self, ui: &mut egui::Ui) {
-        let state = self.state.snapshot();
+        let state = self.state.clone();
         ui.horizontal(|ui| {
             ui.heading(RichText::new("Bot API").size(24.0).color(TEXT));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1348,8 +1404,8 @@ impl GuiApp {
                     .add_enabled(can_update, egui::Button::new(tr("⬆  Обновить сейчас", "⬆  Update now")))
                     .clicked()
                 {
-                    let running = self.state.snapshot().running;
-                    self.backend.send(BackendCommand::Update {
+                    let running = self.state.clone().running;
+                    self.send_backend_command(BackendCommand::Update {
                         start_after: running,
                     });
                     self.show_update_dialog = false;
@@ -1838,8 +1894,8 @@ impl GuiApp {
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
                         if ui.button(tr("Обновить сейчас", "Update now")).clicked() {
-                            let running = self.state.snapshot().running;
-                            self.backend.send(BackendCommand::Update {
+                            let running = self.state.clone().running;
+                            self.send_backend_command(BackendCommand::Update {
                                 start_after: running,
                             });
                             self.show_update_dialog = false;
@@ -1872,7 +1928,7 @@ impl GuiApp {
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         if ui.button(tr("Выйти", "Exit")).clicked() {
-                            self.exit_app.store(true, Ordering::SeqCst);
+                            self.request_exit();
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         }
                         if ui.button(tr("Отмена", "Cancel")).clicked() {
@@ -1914,35 +1970,7 @@ impl GuiApp {
         }
     }
 
-    fn poll_tray(&mut self, ctx: &egui::Context) {
-        let mut events = Vec::new();
-        while let Some(event) = self.tray.try_recv_event() {
-            events.push(event);
-        }
-        for event in events {
-            match event {
-                TrayEvent::ShowSettings => {
-                    self.tab = Tab::Settings;
-                    self.settings_tab = SettingsTab::BotApi;
-                    self.tray.focus_main_window();
-                }
-                TrayEvent::ShowWindow => {
-                    self.tray.focus_main_window();
-                }
-                TrayEvent::HideWindow => {
-                    self.hide_to_tray_requested = true;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                }
-                TrayEvent::StopServices => {
-                    self.toast(tr("Службы остановлены из трея", "Services stopped from tray"), false);
-                }
-                TrayEvent::Exit => {
-                    self.exit_app.store(true, Ordering::SeqCst);
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                }
-            }
-        }
-    }
+
 }
 
 impl Drop for GuiApp {
@@ -1953,7 +1981,7 @@ impl Drop for GuiApp {
 
 impl eframe::App for GuiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.poll_tray(ctx);
+        self.poll_ipc(ctx);
 
         if ctx.input(|i| i.viewport().close_requested()) {
             if self.hide_to_tray_requested {
@@ -1961,15 +1989,15 @@ impl eframe::App for GuiApp {
             } else if self.exit_app.load(Ordering::SeqCst) {
                 // Exit process.
             } else {
-                let tray_ready = self.tray.ready.load(Ordering::SeqCst);
+                let tray_ready = self.tray_ready;
                 if self.draft.general.close_to_tray && tray_ready {
-                    // Destroy the GUI (unload GL/fonts) and keep services in the background.
+                    // Child GUI process exits; background parent keeps services in tray.
                     crate::log_line("GUI closing to tray");
                 } else if self.draft.general.confirm_exit {
                     self.show_close_dialog = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 } else {
-                    self.exit_app.store(true, Ordering::SeqCst);
+                    self.request_exit();
                 }
             }
         }

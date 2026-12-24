@@ -3,6 +3,7 @@
 mod autostart;
 mod bridge;
 mod config;
+mod control;
 mod i18n;
 mod process;
 mod runtime;
@@ -12,9 +13,12 @@ mod ui;
 mod winutil;
 
 use config::{AppConfig, Paths};
+use control::{ControlContext, IpcClient};
 use process::{Backend, BackendCommand};
+use std::collections::VecDeque;
 use std::fs::OpenOptions;
 use std::io::Write;
+use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
@@ -25,7 +29,7 @@ use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 
 static LOG_FILE: OnceLock<Mutex<std::fs::File>> = OnceLock::new();
 
-pub fn init_log(paths: &Paths) {
+fn open_log_file(paths: &Paths) {
     let _ = paths.ensure();
     let file = OpenOptions::new()
         .create(true)
@@ -35,6 +39,10 @@ pub fn init_log(paths: &Paths) {
     if let Some(file) = file {
         let _ = LOG_FILE.set(Mutex::new(file));
     }
+}
+
+pub fn init_log(paths: &Paths) {
+    open_log_file(paths);
     log_line("================ TgBotBridge started ================");
 }
 
@@ -61,9 +69,86 @@ pub fn timestamp() -> String {
     }
 }
 
+fn spawn_gui_child(
+    port: u16,
+    token: &str,
+    open_settings: bool,
+    paths: &Paths,
+    tray: &Tray,
+) -> Result<Child, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("current exe: {e}"))?;
+    let child = Command::new(exe)
+        .arg("--ui")
+        .current_dir(&paths.root)
+        .env("TGBOTBRIDGE_IPC_PORT", port.to_string())
+        .env("TGBOTBRIDGE_IPC_TOKEN", token)
+        .env(
+            "TGBOTBRIDGE_IPC_SETTINGS",
+            if open_settings { "1" } else { "0" },
+        )
+        .spawn()
+        .map_err(|e| format!("spawn UI process: {e}"))?;
+    tray.set_window_alive(true);
+    log_line(&format!("GUI process started (pid {})", child.id()));
+    Ok(child)
+}
+
 fn main() {
     let paths = Paths::discover();
     let _ = paths.ensure();
+
+    // GUI child process mode: only runs eframe/egui and talks to the background
+    // process over a loopback IPC socket. Exits completely when hidden to tray.
+    if std::env::args().any(|a| a == "--ui") {
+        open_log_file(&paths);
+        std::panic::set_hook(Box::new(|info| {
+            log_line(&format!("UI PANIC: {info}"));
+        }));
+        let cfg = AppConfig::load(&paths);
+        i18n::set_language(&cfg.general.language);
+        let Some(ipc) = IpcClient::from_env() else {
+            log_line("UI process: missing IPC environment");
+            return;
+        };
+        let shared = Arc::new(RwLock::new(cfg.clone()));
+        let update_status = Arc::new(Mutex::new(UpdateStatus::default()));
+        let updates = Arc::new(Mutex::new(AvailableUpdates {
+            app_current: APP_CURRENT_VERSION.to_string(),
+            tgws_current: cfg.components.tgws_version.clone(),
+            ..Default::default()
+        }));
+        let exit_app = Arc::new(AtomicBool::new(false));
+        let open_settings = std::env::var("TGBOTBRIDGE_IPC_SETTINGS")
+            .map(|v| v == "1")
+            .unwrap_or(false);
+        let app = ui::GuiApp::new(
+            paths,
+            shared,
+            ipc,
+            updates,
+            update_status,
+            exit_app,
+            open_settings,
+        );
+        let viewport = egui::ViewportBuilder::default()
+            .with_inner_size([1120.0, 760.0])
+            .with_min_inner_size([920.0, 600.0])
+            .with_visible(true)
+            .with_title("TgBotBridge — Telegram Bot API → MTProto");
+        let options = eframe::NativeOptions {
+            viewport,
+            ..Default::default()
+        };
+        if let Err(err) = eframe::run_native(
+            "TgBotBridge",
+            options,
+            Box::new(|cc| Ok(Box::new(app.with_context(cc)))),
+        ) {
+            log_line(&format!("UI process error: {err}"));
+        }
+        return;
+    }
+
     init_log(&paths);
     std::panic::set_hook(Box::new(|info| {
         log_line(&format!("PANIC: {info}"));
@@ -102,11 +187,8 @@ fn main() {
 
     let shared = Arc::new(RwLock::new(cfg.clone()));
     let update_status = Arc::new(Mutex::new(UpdateStatus::default()));
-    let updates = Arc::new(Mutex::new(AvailableUpdates {
-        app_current: APP_CURRENT_VERSION.to_string(),
-        tgws_current: cfg.components.tgws_version.clone(),
-        ..Default::default()
-    }));
+    let exit_app = Arc::new(AtomicBool::new(false));
+    let ui_events: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
 
     let backend = Arc::new(Backend::start(
         paths.clone(),
@@ -114,89 +196,128 @@ fn main() {
         update_status.clone(),
     ));
     let tray = Arc::new(Tray::start(backend.tx.clone()));
+    let control_ctx = Arc::new(ControlContext {
+        paths: paths.clone(),
+        shared: shared.clone(),
+        backend_tx: backend.tx.clone(),
+        state: backend.state.clone(),
+        update_status: update_status.clone(),
+        exit_app: exit_app.clone(),
+        ui_events: ui_events.clone(),
+        tray_ready: tray.ready.clone(),
+    });
+    let control = match control::start_server(control_ctx) {
+        Ok(server) => server,
+        Err(err) => {
+            log_line(&format!("Control server error: {err}"));
+            winutil::message_box(
+                i18n::tr("TgBotBridge — ошибка", "TgBotBridge — error"),
+                &err,
+                true,
+            );
+            return;
+        }
+    };
     backend.send(BackendCommand::Start);
 
-    let exit_app = Arc::new(AtomicBool::new(false));
-    let mut show_window = !cfg.general.start_in_tray;
-    let mut open_settings = false;
-    if !show_window {
+    let mut gui_child: Option<Child> = None;
+    if !cfg.general.start_in_tray {
+        match spawn_gui_child(control.port, &control.token, false, &paths, &tray) {
+            Ok(child) => gui_child = Some(child),
+            Err(err) => {
+                log_line(&format!("GUI spawn failed: {err}"));
+                exit_app.store(true, Ordering::SeqCst);
+            }
+        }
+    } else {
         winutil::trim_memory();
     }
 
     loop {
-        if show_window {
-            tray.set_window_alive(true);
-            let app = ui::GuiApp::new(
-                paths.clone(),
-                shared.clone(),
-                backend.clone(),
-                updates.clone(),
-                update_status.clone(),
-                tray.clone(),
-                exit_app.clone(),
-                open_settings,
-            );
-            open_settings = false;
-            let viewport = egui::ViewportBuilder::default()
-                .with_inner_size([1120.0, 760.0])
-                .with_min_inner_size([920.0, 600.0])
-                .with_visible(true)
-                .with_title("TgBotBridge — Telegram Bot API → MTProto");
-            let options = eframe::NativeOptions {
-                viewport,
-                ..Default::default()
-            };
-            let result = eframe::run_native(
-                "TgBotBridge",
-                options,
-                Box::new(|cc| Ok(Box::new(app.with_context(cc)))),
-            );
-            tray.set_window_alive(false);
-            if let Err(err) = result {
-                log_line(&format!("GUI error: {err}"));
-                winutil::message_box(
-                    i18n::tr("TgBotBridge — ошибка", "TgBotBridge — error"),
-                    &format!("GUI error: {err}"),
-                    true,
-                );
-                exit_app.store(true, Ordering::SeqCst);
-            }
-            if exit_app.load(Ordering::SeqCst) {
-                break;
-            }
-            log_line("GUI unloaded to tray");
-            // Flush pending messages (including winit's deferred window destroy).
-            for _ in 0..5 {
-                winutil::pump_messages();
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            winutil::trim_memory();
-            show_window = false;
-            continue;
+        if exit_app.load(Ordering::SeqCst) {
+            break;
+        }
+        let restart_required = update_status
+            .lock()
+            .map(|s| s.restart_required)
+            .unwrap_or(false);
+        if restart_required {
+            log_line("Update staged; exiting background process for restart");
+            break;
         }
 
-        winutil::pump_messages();
-        match tray.wait_event_timeout(Duration::from_millis(100)) {
-            Some(TrayEvent::ShowWindow) => {
-                show_window = true;
-            }
-            Some(TrayEvent::ShowSettings) => {
-                show_window = true;
-                open_settings = true;
-            }
-            Some(TrayEvent::Exit) => {
-                exit_app.store(true, Ordering::SeqCst);
-                break;
-            }
-            Some(TrayEvent::HideWindow) | Some(TrayEvent::StopServices) | None => {
-                winutil::pump_messages();
-                if exit_app.load(Ordering::SeqCst) {
-                    break;
+        if let Some(child) = gui_child.as_mut() {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    log_line(&format!("GUI process exited ({status})"));
+                    gui_child = None;
+                    tray.set_window_alive(false);
+                    winutil::trim_memory();
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    log_line(&format!("GUI wait error: {err}"));
+                    gui_child = None;
+                    tray.set_window_alive(false);
                 }
             }
         }
+
+        while let Some(event) = tray.try_recv_event() {
+            match event {
+                TrayEvent::ShowWindow => {
+                    if gui_child.is_none() {
+                        match spawn_gui_child(control.port, &control.token, false, &paths, &tray) {
+                            Ok(child) => gui_child = Some(child),
+                            Err(err) => log_line(&format!("GUI spawn failed: {err}")),
+                        }
+                    }
+                }
+                TrayEvent::ShowSettings => {
+                    if gui_child.is_some() {
+                        if let Ok(mut queue) = ui_events.lock() {
+                            queue.push_back("show_settings".into());
+                        }
+                    } else {
+                        match spawn_gui_child(control.port, &control.token, true, &paths, &tray) {
+                            Ok(child) => gui_child = Some(child),
+                            Err(err) => log_line(&format!("GUI spawn failed: {err}")),
+                        }
+                    }
+                }
+                TrayEvent::HideWindow => {
+                    if gui_child.is_some() {
+                        if let Ok(mut queue) = ui_events.lock() {
+                            queue.push_back("hide".into());
+                        }
+                    }
+                }
+                TrayEvent::StopServices => {
+                    if gui_child.is_some() {
+                        if let Ok(mut queue) = ui_events.lock() {
+                            queue.push_back("stop_services".into());
+                        }
+                    }
+                }
+                TrayEvent::Exit => {
+                    exit_app.store(true, Ordering::SeqCst);
+                }
+            }
+        }
+
+        if gui_child.is_none() {
+            winutil::pump_messages();
+            std::thread::sleep(Duration::from_millis(100));
+        } else {
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 
+    if let Some(mut child) = gui_child.take() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    tray.set_window_alive(false);
     drop(tray);
     drop(backend);
     log_line("TgBotBridge exited cleanly");

@@ -1,9 +1,9 @@
 use crate::process::BackendCommand;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
-use std::time::Duration;
+
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -156,21 +156,10 @@ impl Tray {
         rx.try_recv().ok()
     }
 
-    pub fn wait_event_timeout(&self, timeout: Duration) -> Option<TrayEvent> {
-        let rx = self.rx.lock().ok()?;
-        match rx.recv_timeout(timeout) {
-            Ok(event) => Some(event),
-            Err(RecvTimeoutError::Timeout) | Err(RecvTimeoutError::Disconnected) => None,
-        }
-    }
-
     pub fn set_window_alive(&self, alive: bool) {
         self.window_alive.store(alive, Ordering::SeqCst);
     }
 
-    pub fn focus_main_window(&self) {
-        focus_window();
-    }
 }
 
 impl Drop for Tray {

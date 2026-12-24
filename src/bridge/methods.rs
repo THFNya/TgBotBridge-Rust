@@ -238,6 +238,28 @@ fn parse_chat_id(payload: &Map<String, Value>) -> Result<Value, BridgeError> {
         .ok_or_else(|| BridgeError::bad_request("Bad Request: chat_id is required"))
 }
 
+fn log_send_result(
+    bot: &BotRuntime,
+    method: &str,
+    chat_id: &Value,
+    sent: &grammers_client::message::Message,
+    text_len: usize,
+    parse_mode: Option<&str>,
+) {
+    let chat = val_string(chat_id);
+    let id = sent.id();
+    if id <= 0 {
+        bot.log(&format!(
+            "{method} chat_id={chat} ERROR: returned message_id={id} (Telegram/grammers did not provide a valid message id)"
+        ));
+    } else {
+        bot.log(&format!(
+            "{method} chat_id={chat} -> message_id={id} text_len={text_len} parse_mode={}",
+            parse_mode.unwrap_or("none")
+        ));
+    }
+}
+
 pub async fn call_bot_api(
     bot: &BotRuntime,
     method: &str,
@@ -328,6 +350,7 @@ pub async fn call_bot_api(
             let msg = input_message_with_text(&text, mode.as_deref());
             let msg = apply_common(msg, payload)?;
             let sent = bot.client.send_message(peer_ref, msg).await?;
+            log_send_result(bot, "sendMessage", &chat_id, &sent, text.chars().count(), mode.as_deref());
             return Ok(message_result(&sent, &peer, &text));
         }
         "editMessageText" => {
@@ -341,11 +364,21 @@ pub async fn call_bot_api(
             let mode = parse_mode_value(payload, "parse_mode");
             let msg = input_message_with_text(&text, mode.as_deref());
             let msg = apply_common(msg, payload)?;
+            let chat = val_string(&chat_id);
             match bot.client.edit_message(peer_ref, message_id, msg).await {
-                Ok(()) => Ok(synthetic_message_result(message_id, &peer, &text)),
+                Ok(()) => {
+                    bot.log(&format!(
+                        "editMessageText chat_id={chat} message_id={message_id} -> ok text_len={}",
+                        text.chars().count()
+                    ));
+                    Ok(synthetic_message_result(message_id, &peer, &text))
+                }
                 Err(grammers_client::InvocationError::Rpc(ref rpc))
                     if rpc.is("MESSAGE_NOT_MODIFIED") =>
                 {
+                    bot.log(&format!(
+                        "editMessageText chat_id={chat} message_id={message_id} -> unchanged (MESSAGE_NOT_MODIFIED)"
+                    ));
                     Ok(synthetic_message_result(message_id, &peer, &text))
                 }
                 Err(err) => Err(err.into()),
@@ -359,6 +392,10 @@ pub async fn call_bot_api(
                 .ok_or_else(|| BridgeError::bad_request("Bad Request: message_id is required"))?
                 as i32;
             bot.client.delete_messages(peer_ref, &[message_id]).await?;
+            bot.log(&format!(
+                "deleteMessage chat_id={} message_id={message_id} -> ok",
+                val_string(&chat_id)
+            ));
             return Ok(Value::Bool(true));
         }
         "answerCallbackQuery" => {
@@ -401,6 +438,14 @@ pub async fn call_bot_api(
             }
             let msg = apply_common(msg, payload)?;
             let sent = bot.client.send_message(peer_ref, msg).await?;
+            log_send_result(
+                bot,
+                method,
+                &chat_id,
+                &sent,
+                caption.chars().count(),
+                mode.as_deref(),
+            );
             return Ok(message_result(&sent, &peer, &caption));
         }
         "getFile" => {
@@ -498,6 +543,9 @@ async fn get_file(bot: &BotRuntime, file_id: &str) -> Result<Value, BridgeError>
     }
     let size = path.metadata().map(|m| m.len()).unwrap_or(0) as i64;
     let rel = format!("{}/{}", bot.token_key, file_name);
+    bot.log(&format!(
+        "getFile file_id={file_id} -> ok file_path={rel} size={size}"
+    ));
     Ok(json!({
         "file_id": file_id,
         "file_unique_id": file_id,
