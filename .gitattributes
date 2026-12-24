@@ -1,0 +1,6 @@
+* text=auto
+*.rs linguist-language=Rust
+*.ps1 linguist-language=PowerShell
+App/** linguist-vendored
+Licenses/** linguist-documentation
+Docs/** linguist-documentation

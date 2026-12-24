@@ -1,0 +1,31 @@
+#pragma code_page(65001)
+
+1 VERSIONINFO
+FILEVERSION 2,0,1,0
+PRODUCTVERSION 2,0,1,0
+FILEFLAGSMASK 0x3f
+FILEFLAGS 0x0
+FILEOS 0x40004
+FILETYPE 0x1
+FILESUBTYPE 0x0
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "FileDescription", "Telegram Bot API to MTProto bridge (Rust/grammers)"
+            VALUE "FileVersion", "2.0.1"
+            VALUE "ProductName", "TgBotBridge Rust"
+            VALUE "ProductVersion", "2.0.1"
+            VALUE "CompanyName", "TgBotBridge project"
+            VALUE "LegalCopyright", "MIT; botproxybridge MIT; tg-ws-proxy MIT"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END
+
+1 ICON "assets/icon.ico"
+1 24 "app.manifest"

@@ -1,0 +1,16 @@
+App/data/
+App/**/__pycache__/
+target/
+Tools/build/
+Tools/toolchain/
+*.log
+*.session
+*.session-journal
+.env
+.env.*
+
+# Internal release instructions
+RELEASE_UPLOAD.md
+telethon.htm
+telethon.files/
+Release/*.zip
