@@ -98,10 +98,85 @@ fn html_has_rich_tags(html: &str) -> bool {
     })
 }
 
+/// Rich HTML treats raw newlines as ordinary whitespace and collapses them.
+/// Convert line breaks into `<br>` outside `<pre>` and `<table>` blocks so
+/// paragraphs and lines keep the same layout as classic Bot API HTML.
+fn rich_html_with_breaks(html: &str) -> String {
+    let normalized = html.replace("\r\n", "\n").replace('\r', "\n");
+    let mut out = String::with_capacity(normalized.len() + 32);
+    let mut idx = 0usize;
+    let mut pre_depth = 0usize;
+    let mut table_depth = 0usize;
+    while idx < normalized.len() {
+        let next_tag = normalized[idx..].find('<').map(|p| idx + p);
+        let text_end = next_tag.unwrap_or(normalized.len());
+        let segment = &normalized[idx..text_end];
+        if pre_depth > 0 || table_depth > 0 {
+            out.push_str(segment);
+        } else {
+            for ch in segment.chars() {
+                if ch == '\n' {
+                    out.push_str("<br>");
+                } else {
+                    out.push(ch);
+                }
+            }
+        }
+        if text_end == normalized.len() {
+            break;
+        }
+        let Some(gt_rel) = normalized[text_end..].find('>') else {
+            out.push_str(&normalized[text_end..]);
+            break;
+        };
+        let tag_end = text_end + gt_rel + 1;
+        let tag = &normalized[text_end..tag_end];
+        out.push_str(tag);
+        let inner = tag[1..tag.len() - 1].trim();
+        let closing = inner.starts_with('/');
+        let inner = if closing {
+            inner[1..].trim_start()
+        } else {
+            inner
+        };
+        let name: String = inner
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric())
+            .collect::<String>()
+            .to_ascii_lowercase();
+        let self_closing = inner.ends_with('/');
+        if !self_closing {
+            match name.as_str() {
+                "pre" => {
+                    if closing {
+                        pre_depth = pre_depth.saturating_sub(1);
+                    } else {
+                        pre_depth += 1;
+                    }
+                }
+                "table" => {
+                    if closing {
+                        table_depth = table_depth.saturating_sub(1);
+                    } else {
+                        table_depth += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        idx = tag_end;
+    }
+    out
+}
+
+fn input_rich_message_html(text: &str) -> InputRichMessage {
+    InputRichMessage::html(rich_html_with_breaks(text))
+}
+
 fn input_message_with_text(text: &str, parse_mode: Option<&str>) -> InputMessage {
     match parse_mode {
         Some("html") if html_has_rich_tags(text) => {
-            InputMessage::new().rich_message(InputRichMessage::html(text))
+            InputMessage::new().rich_message(input_rich_message_html(text))
         }
         Some("html") => InputMessage::new().html(text),
         Some("markdown") | Some("markdownv2") => InputMessage::new().markdown(text),
@@ -406,7 +481,7 @@ pub async fn call_bot_api(
                     schedule_date: None,
                     schedule_repeat_period: None,
                     quick_reply_shortcut_id: None,
-                    rich_message: Some(InputRichMessage::html(text.clone()).raw),
+                    rich_message: Some(input_rich_message_html(&text).raw),
                 };
                 bot.client.invoke(&req).await.map(|_| ())
             } else {
@@ -605,7 +680,7 @@ async fn get_file(bot: &BotRuntime, file_id: &str) -> Result<Value, BridgeError>
 
 #[cfg(test)]
 mod tests {
-    use super::html_has_rich_tags;
+    use super::{html_has_rich_tags, rich_html_with_breaks};
 
     #[test]
     fn detects_rich_table_tags() {
@@ -620,5 +695,14 @@ mod tests {
         assert!(!html_has_rich_tags("text about table and <b>bold</b>"));
         assert!(!html_has_rich_tags("&lt;table&gt;&lt;tr&gt;&lt;td&gt;not a tag"));
         assert!(!html_has_rich_tags("<track src=\"x\">"));
+    }
+
+    #[test]
+    fn rich_html_keeps_line_breaks() {
+        let html = "<b>Title</b>\r\n\r\nLine 1\nLine 2\n<table>\n<tr>\n<td>A</td>\n</tr>\n</table>\n<pre>x\ny</pre>";
+        let out = rich_html_with_breaks(html);
+        assert!(out.starts_with("<b>Title</b><br><br>Line 1<br>Line 2<br><table>\n<tr>\n<td>A</td>\n</tr>\n</table><br><pre>x\ny</pre>"));
+        assert!(out.contains("<table>\n<tr>\n<td>A</td>\n</tr>\n</table>"));
+        assert!(out.contains("<pre>x\ny</pre>"));
     }
 }

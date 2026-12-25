@@ -23,7 +23,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File Tools\scripts\build.ps1 -Rel
 - `App\TgBotBridge.exe`;
 - `App\tg-ws-proxy.exe`;
 - `App\Docs`, `App\licenses`;
-- `Release\TgBotBridge-Rust-2.1.2-Windows.zip` (структура `App/...`).
+- `Release\TgBotBridge-Rust-2.1.3-Windows.zip` (структура `App/...`).
 
 ## Тесты
 
