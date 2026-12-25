@@ -1,7 +1,7 @@
 use std::io::Cursor;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use grammers_client::message::{Button, InputMessage, ReplyMarkup};
+use grammers_client::message::{Button, InputMessage, InputRichMessage, ReplyMarkup};
 use grammers_client::peer::Peer;
 use grammers_client::tl;
 use grammers_session::types::PeerRef;
@@ -79,8 +79,30 @@ fn parse_mode_value(payload: &Map<String, Value>, key: &str) -> Option<String> {
     })
 }
 
+/// Returns true if HTML contains tags that classic MessageEntity formatting
+/// cannot represent (tables). Telegram renders them only as rich messages.
+fn html_has_rich_tags(html: &str) -> bool {
+    let lower = html.to_ascii_lowercase();
+    const TAGS: [&str; 8] = [
+        "table", "tr", "td", "th", "thead", "tbody", "tfoot", "caption",
+    ];
+    TAGS.iter().any(|tag| {
+        let needle = format!("<{tag}");
+        lower.match_indices(&needle).any(|(idx, _)| {
+            lower
+                .as_bytes()
+                .get(idx + needle.len())
+                .map(|b| matches!(b, b'>' | b'/' | b' ' | b'\t' | b'\n' | b'\r'))
+                .unwrap_or(false)
+        })
+    })
+}
+
 fn input_message_with_text(text: &str, parse_mode: Option<&str>) -> InputMessage {
     match parse_mode {
+        Some("html") if html_has_rich_tags(text) => {
+            InputMessage::new().rich_message(InputRichMessage::html(text))
+        }
         Some("html") => InputMessage::new().html(text),
         Some("markdown") | Some("markdownv2") => InputMessage::new().markdown(text),
         _ => InputMessage::new().text(text),
@@ -126,17 +148,21 @@ fn build_markup(payload: &Map<String, Value>) -> Result<Option<ReplyMarkup>, Bri
     }
 }
 
-fn apply_common(
-    mut msg: InputMessage,
-    payload: &Map<String, Value>,
-) -> Result<InputMessage, BridgeError> {
+fn preview_disabled(payload: &Map<String, Value>) -> bool {
     let mut disable_preview = payload_bool(payload, "disable_web_page_preview", false);
     if let Some(lpo) = payload.get("link_preview_options").and_then(parse_json_field) {
         if let Some(disabled) = lpo.get("is_disabled") {
             disable_preview = disable_preview || parse_bool(disabled);
         }
     }
-    msg = msg.link_preview(!disable_preview);
+    disable_preview
+}
+
+fn apply_common(
+    mut msg: InputMessage,
+    payload: &Map<String, Value>,
+) -> Result<InputMessage, BridgeError> {
+    msg = msg.link_preview(!preview_disabled(payload));
     if let Some(reply) = payload_i64(payload, "reply_to_message_id")
         .or_else(|| payload_i64(payload, "message_thread_id"))
     {
@@ -362,13 +388,36 @@ pub async fn call_bot_api(
                 as i32;
             let text = payload_str(payload, "text").unwrap_or_default();
             let mode = parse_mode_value(payload, "parse_mode");
-            let msg = input_message_with_text(&text, mode.as_deref());
-            let msg = apply_common(msg, payload)?;
             let chat = val_string(&chat_id);
-            match bot.client.edit_message(peer_ref, message_id, msg).await {
+            let rich_html = matches!(mode.as_deref(), Some("html")) && html_has_rich_tags(&text);
+            let result = if rich_html {
+                // grammers Client::edit_message does not forward rich_message yet,
+                // so invoke messages.editMessage directly to keep tables rendered.
+                let markup = build_markup(payload)?;
+                let req = tl::functions::messages::EditMessage {
+                    no_webpage: preview_disabled(payload),
+                    invert_media: false,
+                    peer: peer_ref.into(),
+                    id: message_id,
+                    message: None,
+                    media: None,
+                    reply_markup: markup.map(|m| m.raw),
+                    entities: None,
+                    schedule_date: None,
+                    schedule_repeat_period: None,
+                    quick_reply_shortcut_id: None,
+                    rich_message: Some(InputRichMessage::html(text.clone()).raw),
+                };
+                bot.client.invoke(&req).await.map(|_| ())
+            } else {
+                let msg = input_message_with_text(&text, mode.as_deref());
+                let msg = apply_common(msg, payload)?;
+                bot.client.edit_message(peer_ref, message_id, msg).await
+            };
+            match result {
                 Ok(()) => {
                     bot.log(&format!(
-                        "editMessageText chat_id={chat} message_id={message_id} -> ok text_len={}",
+                        "editMessageText chat_id={chat} message_id={message_id} -> ok text_len={} rich={rich_html}",
                         text.chars().count()
                     ));
                     Ok(synthetic_message_result(message_id, &peer, &text))
@@ -552,4 +601,24 @@ async fn get_file(bot: &BotRuntime, file_id: &str) -> Result<Value, BridgeError>
         "file_path": rel,
         "file_size": size,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::html_has_rich_tags;
+
+    #[test]
+    fn detects_rich_table_tags() {
+        assert!(html_has_rich_tags("<b>Hi</b><table><tr><td>A</td></tr></table>"));
+        assert!(html_has_rich_tags("<TABLE border=1><TR><TD>x</TD></TR></TABLE>"));
+        assert!(html_has_rich_tags("<table\n><tr><td>x</td></tr></table>"));
+    }
+
+    #[test]
+    fn ignores_regular_html_and_escaped_tags() {
+        assert!(!html_has_rich_tags("<b>bold</b> <i>italic</i> <a href=\"x\">link</a>"));
+        assert!(!html_has_rich_tags("text about table and <b>bold</b>"));
+        assert!(!html_has_rich_tags("&lt;table&gt;&lt;tr&gt;&lt;td&gt;not a tag"));
+        assert!(!html_has_rich_tags("<track src=\"x\">"));
+    }
 }

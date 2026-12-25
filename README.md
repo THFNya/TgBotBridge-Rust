@@ -99,7 +99,7 @@ Cargo.toml
 
 ## Статус и ограничения
 
-- Версия **2.1.1** — Rust-форк оригинального TgBotBridge.
+- Версия **2.1.2** — Rust-форк оригинального TgBotBridge.
 - Проверено: сборка, запуск GUI, запуск `tg-ws-proxy-rs`, SOCKS5-туннель
   grammers → Telegram (получен RPC-ответ Telegram), HTTP `/health`,
   обработка ошибок Bot API, юнит-тесты.
