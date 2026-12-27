@@ -29,6 +29,52 @@ use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 
 static LOG_FILE: OnceLock<Mutex<std::fs::File>> = OnceLock::new();
 
+const APP_ICON_ICO: &[u8] = include_bytes!("../assets/icon.ico");
+
+/// Decode the largest PNG frame from the embedded .ico so eframe/winit can set
+/// both the title-bar icon and the Windows taskbar icon (instead of egui's default).
+fn load_window_icon() -> Option<egui::IconData> {
+    let bytes = APP_ICON_ICO;
+    if bytes.len() < 6 || u16::from_le_bytes([bytes[2], bytes[3]]) != 1 {
+        return None;
+    }
+    let count = u16::from_le_bytes([bytes[4], bytes[5]]) as usize;
+    let mut best: Option<(u32, &[u8])> = None;
+    for i in 0..count {
+        let entry = 6 + i * 16;
+        if entry + 16 > bytes.len() {
+            break;
+        }
+        let width = match bytes[entry] {
+            0 => 256,
+            w => w as u32,
+        };
+        let size = u32::from_le_bytes(bytes[entry + 8..entry + 12].try_into().ok()?) as usize;
+        let offset =
+            u32::from_le_bytes(bytes[entry + 12..entry + 16].try_into().ok()?) as usize;
+        let data = bytes.get(offset..offset.checked_add(size)?)?;
+        if data.starts_with(b"\x89PNG\r\n\x1a\n")
+            && best.map(|(best_w, _)| width > best_w).unwrap_or(true)
+        {
+            best = Some((width, data));
+        }
+    }
+    let (_, png_bytes) = best?;
+    let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
+    let mut reader = decoder.read_info().ok()?;
+    let mut buf = vec![0u8; reader.output_buffer_size()?];
+    let info = reader.next_frame(&mut buf).ok()?;
+    if info.color_type != png::ColorType::Rgba || info.bit_depth != png::BitDepth::Eight {
+        return None;
+    }
+    buf.truncate(info.buffer_size());
+    Some(egui::IconData {
+        rgba: buf,
+        width: info.width,
+        height: info.height,
+    })
+}
+
 fn open_log_file(paths: &Paths) {
     let _ = paths.ensure();
     let file = OpenOptions::new()
@@ -130,11 +176,14 @@ fn main() {
             exit_app,
             open_settings,
         );
-        let viewport = egui::ViewportBuilder::default()
+        let mut viewport = egui::ViewportBuilder::default()
             .with_inner_size([1120.0, 760.0])
             .with_min_inner_size([920.0, 600.0])
             .with_visible(true)
             .with_title("TgBotBridge — Telegram Bot API → MTProto");
+        if let Some(icon) = load_window_icon() {
+            viewport = viewport.with_icon(icon);
+        }
         let options = eframe::NativeOptions {
             viewport,
             ..Default::default()
@@ -321,4 +370,18 @@ fn main() {
     drop(tray);
     drop(backend);
     log_line("TgBotBridge exited cleanly");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::load_window_icon;
+
+    #[test]
+    fn embedded_window_icon_decodes() {
+        let icon = load_window_icon().expect("embedded icon.ico should contain a PNG frame");
+        assert_eq!(icon.width, 256);
+        assert_eq!(icon.height, 256);
+        assert_eq!(icon.rgba.len(), 256 * 256 * 4);
+        assert!(icon.rgba.iter().any(|b| *b != 0));
+    }
 }

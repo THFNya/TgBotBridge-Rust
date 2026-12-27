@@ -3648,7 +3648,7 @@ dependencies = [
 
 [[package]]
 name = "tgbotbridge"
-version = "2.1.3"
+version = "2.1.4"
 dependencies = [
  "axum",
  "bytes",
@@ -3660,6 +3660,7 @@ dependencies = [
  "grammers-mtsender",
  "grammers-session",
  "multer",
+ "png",
  "rand 0.8.8",
  "serde",
  "serde_json",
